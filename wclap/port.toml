@@ -1,0 +1,11 @@
+version = "1.2.1"
+title = "MidiStrummer"
+description = "Strums MIDI chords, freely or in time with the song"
+authors = ["MrMatch246"]
+license = "GPL-3.0-only"
+
+[upstream]
+repository = "https://github.com/MrMatch246/MidiStrummer"
+version = "1.2.1"
+commit = "6975ce87697d2ba2ca94f4b583ed0836e60cac1c"
+changes = "Built for WebAssembly, with the editor as a separate web module. Notes no longer hang when they are released early or the host resets, and controllers pass at once instead of being strummed."

@@ -2,7 +2,9 @@
 
 //#include <D2DBaseTypes.h>
 
+#if !MIDISTRUMMER_HEADLESS
 #include "PluginEditor.h"
+#endif
 
 //==============================================================================
 MidiStrummerAudioProcessor::MidiStrummerAudioProcessor()
@@ -104,14 +106,20 @@ void MidiStrummerAudioProcessor::changeProgramName(int index, const juce::String
 //==============================================================================
 void MidiStrummerAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
-    // Use this method as the place to do any pre-playback
-    // initialisation that you need..
+    juce::ignoreUnused(sampleRate, samplesPerBlock);
+    processedMidi.ensureSize(65536); // the audio thread should not have to allocate
+    reset();
 }
 
 void MidiStrummerAudioProcessor::releaseResources()
 {
-    // When playback stops, you can use this as an opportunity to free up any
-    // spare memory, etc.
+    reset();
+}
+
+void MidiStrummerAudioProcessor::reset()
+{
+    // The next block ends the notes that sound and forgets the ones that wait.
+    endAllNotes = true;
 }
 
 bool MidiStrummerAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const
@@ -138,17 +146,33 @@ bool MidiStrummerAudioProcessor::isBusesLayoutSupported(const BusesLayout& layou
 #endif
 }
 
+void MidiStrummerAudioProcessor::play(int channel, int note, juce::MidiBuffer& midi)
+{
+    auto& waiting = waitingNotes[channel][note];
+    midi.addEvent(juce::MidiMessage::noteOn(channel + 1, note, waiting.velocity), waiting.position);
+    waiting.position = -1;
+    soundingNotes[channel][note] = true;
+}
+
+void MidiStrummerAudioProcessor::forgetWaiting(int channel)
+{
+    for (auto& waiting : waitingNotes[channel])
+        waiting.position = -1;
+}
+
 void MidiStrummerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
                                               juce::MidiBuffer& midiMessages)
 {
-
-
-
     const int numSamples = buffer.getNumSamples();
     const auto sampleRate = getSampleRate();
 
-    bpm = getPlayHead()->getPosition()->getBpm().orFallback(120);
-    timeSig = *getPlayHead()->getPosition()->getTimeSignature();
+    juce::AudioPlayHead::PositionInfo position;
+    if (auto* head = getPlayHead())
+        position = head->getPosition().orFallback(juce::AudioPlayHead::PositionInfo{});
+
+    bpm = position.getBpm().orFallback(120);
+    timeSig = position.getTimeSignature().orFallback(juce::AudioPlayHead::TimeSignature{4, 4});
+    hostTimeSig = timeSig;
 
 
     int strumSampleDelay = 0;
@@ -156,32 +180,34 @@ void MidiStrummerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     {
         int numerator =  timeSig.numerator == 0 ? 4 : timeSig.numerator;
         int denominator = timeSigList[timeSignatureChoice->getIndex()];
-        strumSampleDelay = static_cast<int>(timePerBeat(bpm, numerator, denominator, isTripletParameter->load()) * sampleRate / 1000.0f);
+        strumSampleDelay = static_cast<int>(timePerBeat(juce::jmax(1, static_cast<int>(bpm)), numerator, denominator, isTripletParameter->load()) * sampleRate / 1000.0f);
     }
     else
         strumSampleDelay = static_cast<int>(*strumDelayParameter * sampleRate / 1000.0f);
 
+    processedMidi.clear();
+
+    if (endAllNotes.exchange(false))
+    {
+        for (int channel = 0; channel < 16; channel++)
+        {
+            forgetWaiting(channel);
+            for (int note = 0; note < 128; note++)
+                if (soundingNotes[channel][note])
+                    processedMidi.addEvent(juce::MidiMessage::noteOff(channel + 1, note), 0);
+            soundingNotes[channel].reset();
+        }
+    }
+
     int strumSampleOffset = 0;
     int eventsAhead = midiMessages.getNumEvents();
 
-
-    // if (eventsAhead > 0)
-    // {
-    //     DBG("Midi Events: " + juce::String(eventsAhead));
-    //     DBG("BPM: " + juce::String(bpm) + " TimeSig: " + juce::String(timeSig.numerator) + "/" +
-    //         juce::String(timeSig.denominator));
-    // }
-
-    juce::MidiBuffer newPreholdMidiBuffer;
-    juce::MidiBuffer processedMidi;
-    juce::SortedSet<int> notes;
+    std::bitset<128> notes;
     for (const auto metadata : midiMessages)
     {
         const auto msg = metadata.getMessage();
         if (msg.isNoteOn())
-        {
-            notes.add(msg.getNoteNumber());
-        }
+            notes[msg.getNoteNumber()] = true;
     }
 
 
@@ -192,95 +218,88 @@ void MidiStrummerAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer,
     {
         eventsAhead--;
         const auto msg = metadata.getMessage();
-        const auto NoteNumber = msg.getNoteNumber();
         const auto originalSamplePosition = metadata.samplePosition;
         if (msg.isNoteOff())
         {
-            if (preholdNotes.count(NoteNumber) == 1 && preholdNotes[NoteNumber] >= originalSamplePosition)
-            {
-                preholdNotes.erase(NoteNumber);
-            }
-            else
-            {
+            const auto channel = msg.getChannel() - 1;
+            const auto note = msg.getNoteNumber();
+            auto& waiting = waitingNotes[channel][note];
+
+            if (waiting.position >= 0 && waiting.position < originalSamplePosition)
+                play(channel, note, processedMidi);
+
+            // A note that is released before its turn is not played at all.
+            const auto wasWaiting = std::exchange(waiting.position, -1) >= 0;
+            if (!wasWaiting || soundingNotes[channel][note])
                 processedMidi.addEvent(msg, originalSamplePosition);
+            soundingNotes[channel][note] = false;
+            continue;
+        }
+
+        if (!enforceOrderParameter->load() && !onNoteSeen)
+        {
+            onNoteSeen = true;
+            if (isStrummingUpParameter->load())
+                strumSampleOffset = 0;
+            else
+                strumSampleOffset = strumSampleDelay * (eventsAhead);
+        }
+
+        if (msg.isNoteOn())
+        {
+            const auto channel = msg.getChannel() - 1;
+            const auto note = msg.getNoteNumber();
+            auto targetSamplePosition = originalSamplePosition + strumSampleOffset;
+            if (enforceOrderParameter->load())
+            {
+                int index = 0; // among the notes of this block, from the lowest
+                for (int i = 0; i < note; i++)
+                    index += notes[i];
+                if (!isStrummingUpParameter->load())
+                    index = static_cast<int>(notes.count()) - index - 1;
+                targetSamplePosition = originalSamplePosition + index * strumSampleDelay;
             }
+
+            auto& waiting = waitingNotes[channel][note];
+            if (waiting.position >= 0 && waiting.position <= originalSamplePosition)
+                play(channel, note, processedMidi);
+            waiting = {targetSamplePosition, msg.getVelocity()};
         }
         else
         {
-
-            auto targetSamplePosition = -1;
-            if (enforceOrderParameter->load())
+            // Everything else is not strummed, but takes a step like a note.
+            if (msg.isAllNotesOff() || msg.isAllSoundOff())
             {
-                int strumOffset = 0;
-                if (!isStrummingUpParameter->load())
-                    strumOffset = (notes.size() - notes.indexOf(NoteNumber) - 1) * strumSampleDelay;
-                else
-                    strumOffset = notes.indexOf(NoteNumber) * strumSampleDelay;
-                targetSamplePosition = originalSamplePosition + strumOffset;
+                forgetWaiting(msg.getChannel() - 1);
+                soundingNotes[msg.getChannel() - 1].reset();
             }
+            processedMidi.addEvent(msg, originalSamplePosition);
+        }
+
+        if (!enforceOrderParameter->load())
+        {
+            if (isStrummingUpParameter->load())
+                strumSampleOffset += strumSampleDelay;
             else
-            {
-                if (onNoteSeen == false)
-                {
-                    onNoteSeen = true;
-                    if (isStrummingUpParameter->load())
-                        strumSampleOffset = 0;
-                    else
-                        strumSampleOffset = strumSampleDelay * (eventsAhead);
-                }
-                targetSamplePosition = originalSamplePosition + strumSampleOffset;
-            }
-
-
-
-            const auto newTargetPosition = targetSamplePosition - numSamples;
-            if (targetSamplePosition <= numSamples)
-            {
-                processedMidi.addEvent(msg, targetSamplePosition);
-                preholdNotes.erase(NoteNumber);
-            }
-            else
-            {
-                preholdNotes[NoteNumber] = newTargetPosition;
-                newPreholdMidiBuffer.addEvent(msg, newTargetPosition);
-            }
-
-
-            if(!enforceOrderParameter->load())
-            {
-                if (isStrummingUpParameter->load())
-                    strumSampleOffset += strumSampleDelay;
-                else
-                    strumSampleOffset -= strumSampleDelay;
-            }
-
+                strumSampleOffset -= strumSampleDelay;
         }
     }
 
 
-    for (const auto metadata : preholdMidiBuffer)
+    for (int channel = 0; channel < 16; channel++)
     {
-        const auto msg = metadata.getMessage();
-        const int NoteNumber = msg.getNoteNumber();
-        const int currentTargetSPos = metadata.samplePosition;
-        const int newTargetSPos = currentTargetSPos - numSamples;
-
-        if (currentTargetSPos <= numSamples)
+        for (int note = 0; note < 128; note++)
         {
-            if (preholdNotes.erase(NoteNumber) == 1)
-                processedMidi.addEvent(msg, currentTargetSPos);
-        }
-        else if (preholdNotes.count(NoteNumber) == 1 && currentTargetSPos > numSamples)
-        {
-            if (preholdNotes[NoteNumber] == currentTargetSPos)
-            {
-                preholdNotes[NoteNumber] = newTargetSPos;
-                newPreholdMidiBuffer.addEvent(msg, newTargetSPos);
-            }
+            auto& waiting = waitingNotes[channel][note];
+            if (waiting.position < 0)
+                continue;
+            if (waiting.position < numSamples)
+                play(channel, note, processedMidi);
+            else
+                waiting.position -= numSamples;
         }
     }
 
-    preholdMidiBuffer.swapWith(newPreholdMidiBuffer);
     midiMessages.swapWith(processedMidi);
 }
 
@@ -292,7 +311,11 @@ bool MidiStrummerAudioProcessor::hasEditor() const
 
 juce::AudioProcessorEditor* MidiStrummerAudioProcessor::createEditor()
 {
+#if MIDISTRUMMER_HEADLESS
+    return nullptr;
+#else
     return new MidiStrummerAudioProcessorEditor(*this , parameters);
+#endif
 }
 
 

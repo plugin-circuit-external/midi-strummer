@@ -2,18 +2,23 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
+#include <array>
+#include <atomic>
+#include <bitset>
+
 //==============================================================================
 class MidiStrummerAudioProcessor final : public juce::AudioProcessor
 {
 public:
     juce::AudioParameterFloat* strumDelayMs;
-    double bpm{};
+    std::atomic<double> bpm{};
     juce::AudioParameterBool* isSynced;
     juce::AudioParameterBool* isTriplet;
     juce::AudioParameterBool* isStrummingUp;
     juce::AudioParameterBool* enforceOrder;
     juce::AudioParameterChoice* timeSignatureChoice;
     juce::AudioPlayHead::TimeSignature timeSig{4, 4};
+    std::atomic<juce::AudioPlayHead::TimeSignature> hostTimeSig{juce::AudioPlayHead::TimeSignature{4, 4}}; // timeSig, for other threads
     const juce::StringArray choices(bool triplet = false);
 
 
@@ -24,6 +29,7 @@ public:
 
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
+    void reset() override;
 
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
 
@@ -71,10 +77,20 @@ public:
 
 
 private:
-    std::map<int, int> preholdNotes;
-    juce::MidiBuffer preholdMidiBuffer;
-    juce::AudioPlayHead* playHead{};
-    juce::AudioPlayHead::CurrentPositionInfo cpi;
+    // A note that waits for its place in the strum. The position counts from the start of the current block.
+    struct WaitingNote
+    {
+        int position = -1; // -1: none
+        juce::uint8 velocity = 0;
+    };
+
+    void play(int channel, int note, juce::MidiBuffer& midi);
+    void forgetWaiting(int channel);
+
+    std::array<std::array<WaitingNote, 128>, 16> waitingNotes;
+    std::array<std::bitset<128>, 16> soundingNotes;
+    std::atomic<bool> endAllNotes{false};
+    juce::MidiBuffer processedMidi;
     juce::AudioProcessorValueTreeState parameters;
     std::atomic<float>* strumDelayParameter = nullptr;
     std::atomic<float>* isSyncedParameter = nullptr;

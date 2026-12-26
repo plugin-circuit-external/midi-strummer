@@ -53,7 +53,7 @@ MidiStrummerAudioProcessorEditor::MidiStrummerAudioProcessorEditor(MidiStrummerA
 
     addAndMakeVisible(tripletButton);
     tripletButton.setClickingTogglesState(true);
-    tripletButton.setButtonText("Normal");
+    tripletButton.setButtonText("Triplet"); // as it is on until the attachment switches it off
     setButtonColors(tripletButton);
     tripletButton.setToggleState(true, juce::NotificationType::dontSendNotification);
     tripletButton.addListener(this);
@@ -79,7 +79,7 @@ MidiStrummerAudioProcessorEditor::MidiStrummerAudioProcessorEditor(MidiStrummerA
 
 
     addAndMakeVisible(timeSignatureComboBox);
-    juce::StringArray choices = processorRef.choices(false);
+    juce::StringArray choices = processorRef.choices(tripletButton.getToggleState());
     timeSignatureComboBox.clear();
     for (int i = 0; i < choices.size(); i++)
     {

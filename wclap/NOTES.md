@@ -32,5 +32,7 @@ In `PluginProcessor.cpp`:
 - Without a transport, tempo or time signature it uses 120 and 4/4 instead of reading what isn't there.
 - The audio thread doesn't allocate.
 
+In `PluginEditor.cpp`: a reopened editor shows the triplet mode and its time signatures. It said "Normal".
+
 `createEditor()` returns nothing with `MIDISTRUMMER_HEADLESS`: `module.wasm` plays and has no editor, `ui.wasm` holds a second
 processor that is only edited and shown. The silent audio output is left out.
